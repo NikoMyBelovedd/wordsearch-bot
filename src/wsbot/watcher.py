@@ -593,6 +593,10 @@ class PopupWatcher(threading.Thread):
         self._esc_round = 0  # full 3-step recovery rounds done since the game was last seen
         self._esc_t = 0.0
         self._esc_relaunches: deque[float] = deque(maxlen=8)
+        # When the bot last finished a level (bot.py sets it): a relaunch that got the game going
+        # again, levels and all, isn't "lost" (Tyler 11/28: an ad after nearly every level on an
+        # iPhone 13; each relaunch fixed it, yet 4 in 20 min stopped the bot).
+        self.last_level_at = 0.0
         # The button tapped since the board was last seen and when that started (see
         # TAP_STUCK_S); None after the board or once another button is tapped
         self._tap_run: tuple[str, float] | None = None
@@ -1393,7 +1397,7 @@ class PopupWatcher(threading.Thread):
         dry = getattr(self.device, "dry_run", False)
         if self._esc_step == 0 and unknown >= UNKNOWN_RELAUNCH_S:
             self._esc_step, self._esc_t = 1, now
-            recent = [t for t in self._esc_relaunches if now - t < 1200]
+            recent = [t for t in self._esc_relaunches if now - t < 1200 and t > self.last_level_at]
             self._esc_relaunches.append(now)
             if len(recent) >= 3:  # relaunched, got back, lost again: over and over
                 self._fatal(

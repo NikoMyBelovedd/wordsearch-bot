@@ -886,6 +886,7 @@ class Bot:
                     self.stats.levels += 1
                     self.stats.level_times.append(dt)
                     self.goal.record_level()
+                    self.watcher.last_level_at = time.monotonic()
                     log("LEVEL", f"#{n} done in {dt:.1f}s · today {self.goal.done_today}")
                     previous = grid
                     self._pace(dt)

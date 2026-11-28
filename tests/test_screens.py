@@ -426,6 +426,24 @@ def test_relaunch_loops_give_up(clock, tmp_path):
     assert len(fatal) == 1 and "lost the game" in fatal[0]
 
 
+def test_relaunches_with_levels_in_between_keep_going(clock, tmp_path):
+    """An ad after every level (Tyler 11/28, iPhone 13): each relaunch got the game back and
+    the bot finished a level before the next one. That is progress, never "lost the game"."""
+    blank = np.full((1334, 750, 3), (40, 30, 20), np.uint8)
+    shots = []
+    for k in range(6):
+        shots += [Shot(1000 * k + i, blank, CALIB) for i in range(50)]
+        shots += [shot_of("loading", 1000 * k + 500 + i) for i in range(3)]
+    w, phone = watcher_on(shots, tmp_path)
+    fatal = []
+    w.on_fatal = fatal.append
+    for _ in range(6):
+        run(w, clock, 53)
+        w.last_level_at = clock.t  # the bot finished a level after getting back
+    assert phone.launches >= 5
+    assert not fatal
+
+
 def test_a_button_that_never_goes_away_escalates(clock, tmp_path, monkeypatch):
     """A Bonus "Claim" tapped 317 times in 15 min, the game taking none of them: every
     tap counted as "in the game", so only AutomationHQ's stall check got it out."""
