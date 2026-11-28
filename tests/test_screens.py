@@ -258,8 +258,9 @@ def test_country_complete_taps_the_gift_and_waits_on_the_reward(clock, tmp_path)
     assert [t[2] for t in phone.taps] == ["country_coin"]  # tap_after: still there
 
 
-def test_unknown_screen_escalates_step_by_step(clock, tmp_path):
+def test_unknown_screen_escalates_step_by_step(clock, tmp_path, monkeypatch):
     """No board, nothing known: relaunch, then restart + reconnect, then give up (exit)."""
+    monkeypatch.setattr(watcher_mod, "UNKNOWN_ROUNDS", 1)  # the rounds: see below
     blank = np.full((1334, 750, 3), (40, 30, 20), np.uint8)
     w, phone = watcher_on([Shot(1, blank, CALIB)], tmp_path)
     fatal = []
@@ -278,6 +279,120 @@ def test_unknown_screen_escalates_step_by_step(clock, tmp_path):
     assert phone.taps == []
     # the same unknown screen is saved once, not every few seconds
     assert len(list(tmp_path.glob("unknown_popup_*"))) == 1
+
+
+class AndroidPhone(Phone):
+    """An Android phone whose foreground app follows a script: `front` is a list of
+    packages, one per foreground() look (the last one repeats); app_start puts the game
+    in front only once `store_holds` starts have been ignored; app_stop of a package
+    that is in front removes it (to `after_stop`)."""
+
+    platform = "android"
+
+    def __init__(self, shots, front, store_holds=0, after_stop="com.launcher"):
+        super().__init__(shots)
+        self.front = front
+        self.holds = store_holds
+        self.after_stop = after_stop
+        self.stopped: list[str] = []
+        self.backs = 0
+        self.looks = 0
+
+    def foreground(self) -> str:
+        self.looks += 1
+        return self.front[0]
+
+    def app_start(self, package) -> None:
+        self.launches += 1
+        if self.holds > 0:
+            self.holds -= 1  # the store stays in front
+        else:
+            self.front[:] = [package]
+
+    def app_stop(self, package) -> None:
+        self.stops += 1
+        self.stopped.append(package)
+        if package == self.front[0]:
+            self.front[:] = [self.after_stop]
+
+    def back(self, *, why="") -> bool:
+        self.backs += 1
+        return True
+
+
+STORE = "com.android.vending"
+BLANK = np.full((1334, 750, 3), (40, 30, 20), np.uint8)
+
+
+def android_watcher(tmp_path, front, **kw):
+    phone = AndroidPhone([Shot(1, BLANK, CALIB)], front, **kw)
+    w = PopupWatcher(phone, ROOT / "templates" / "ios", "pkg", tmp_path)
+    w._last_app_check = float("inf")
+    fatal = []
+    w.on_fatal = fatal.append
+    return w, phone, fatal
+
+
+def test_play_store_in_front_is_force_stopped_before_the_game_starts(clock, tmp_path):
+    w, phone, fatal = android_watcher(tmp_path, [STORE])
+    run(w, clock, watcher_mod.UNKNOWN_RELAUNCH_S)
+    assert phone.stopped == [STORE]  # not the game, not the launcher
+    assert phone.launches == 1 and phone.front == ["pkg"]  # and the game is in front
+    assert not fatal
+
+
+def test_store_that_stays_over_the_first_start_is_stopped_again(clock, tmp_path):
+    """The first start doesn't get the game in front (the store comes straight back):
+    the step isn't done until the game is verified in front, so it stops the store and
+    starts again at once."""
+    w, phone, _ = android_watcher(tmp_path, [STORE], store_holds=1, after_stop=STORE)
+    run(w, clock, watcher_mod.UNKNOWN_RELAUNCH_S)
+    assert phone.stopped == [STORE, STORE] and phone.launches == 2
+    assert phone.backs == 2  # still there after each stop: Back
+    assert phone.front == ["pkg"]
+
+
+def test_launcher_in_front_is_never_stopped(clock, tmp_path):
+    for home in ("com.google.android.apps.nexuslauncher", "com.android.systemui", "com.miui.home"):
+        w, phone, _ = android_watcher(tmp_path, [home])
+        run(w, clock, watcher_mod.UNKNOWN_RELAUNCH_S)
+        assert phone.stopped == [] and phone.backs == 0
+        assert phone.launches == 1 and phone.front == ["pkg"]
+
+
+def test_a_store_that_never_goes_keeps_recovering_then_exits(clock, tmp_path):
+    class Stubborn(AndroidPhone):
+        def app_stop(self, package) -> None:
+            self.stops += 1
+            self.stopped.append(package)
+
+        def app_start(self, package) -> None:
+            self.launches += 1
+
+    phone = Stubborn([Shot(1, BLANK, CALIB)], [STORE])
+    w = PopupWatcher(phone, ROOT / "templates" / "ios", "pkg", tmp_path)
+    w._last_app_check = float("inf")
+    fatal = []
+    w.on_fatal = fatal.append
+    one_round = watcher_mod.UNKNOWN_RESTART_S + watcher_mod.UNKNOWN_GIVE_UP_S
+    rounds = watcher_mod.UNKNOWN_ROUNDS
+    run(w, clock, watcher_mod.UNKNOWN_RELAUNCH_S + one_round * (rounds - 1) + one_round - 5)
+    assert not fatal  # still trying
+    assert w._esc_round == rounds - 1
+    run(w, clock, 10)
+    assert len(fatal) == 1 and f"{rounds} recovery rounds" in fatal[0]
+    assert phone.reconnects == rounds  # one phone-link restart per round
+    assert set(phone.stopped) >= {STORE, "pkg"}
+
+
+def test_the_store_going_away_midway_ends_the_rounds(clock, tmp_path):
+    w, phone, fatal = android_watcher(tmp_path, [STORE], store_holds=100)
+    run(w, clock, watcher_mod.UNKNOWN_RELAUNCH_S + 5)
+    assert phone.launches == 2 and w._esc_step == 1  # start tried twice, not verified
+    phone.holds = 0  # the store lets go
+    w.last_known = clock.t  # the game's screen is known again
+    run(w, clock, 2)
+    assert w._esc_step == 0 and w._esc_round == 0 and not fatal
 
 
 def test_back_in_the_game_resets_the_escalation(clock, tmp_path):
@@ -311,9 +426,10 @@ def test_relaunch_loops_give_up(clock, tmp_path):
     assert len(fatal) == 1 and "lost the game" in fatal[0]
 
 
-def test_a_button_that_never_goes_away_escalates(clock, tmp_path):
+def test_a_button_that_never_goes_away_escalates(clock, tmp_path, monkeypatch):
     """A Bonus "Claim" tapped 317 times in 15 min, the game taking none of them: every
     tap counted as "in the game", so only AutomationHQ's stall check got it out."""
+    monkeypatch.setattr(watcher_mod, "UNKNOWN_ROUNDS", 1)
     w, phone = watcher_on([shot_of("keep_playing", i) for i in range(1, 400)], tmp_path)
     fatal = []
     w.on_fatal = fatal.append

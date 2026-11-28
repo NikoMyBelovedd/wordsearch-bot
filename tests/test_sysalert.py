@@ -402,9 +402,12 @@ def test_a_safe_alert_gets_one_tap_on_its_safe_button(name, clock, tmp_path):
 
 @ocr
 @pytest.mark.parametrize("name", [n for n in ALERT_FRAMES if not TRUTH[n]["tap"]])
-def test_an_alert_with_no_safe_button_is_never_tapped(name, clock, tmp_path, logged):
+def test_an_alert_with_no_safe_button_is_never_tapped(name, clock, tmp_path, logged, monkeypatch):
     """Settings/OK, Update, Trust: no tap, ever. The picture is saved once and the
     unknown-screen recovery takes over (relaunch, restart, then a loud exit)."""
+    monkeypatch.setattr(
+        watcher_mod, "UNKNOWN_ROUNDS", 1
+    )  # one round: the rounds are tested in test_screens
     w, phone = watcher_on(shots_of(name), tmp_path)
     fatal: list[str] = []
     w.on_fatal = fatal.append

@@ -114,6 +114,15 @@ TAP_STUCK_S = 60.0
 UNKNOWN_RELAUNCH_S = 45.0
 UNKNOWN_RESTART_S = 60.0
 UNKNOWN_GIVE_UP_S = 120.0
+# The three steps above are one round (3 min). A foreign app that keeps coming back (a
+# Play Store page an ad opened) can take several: only after this many rounds (~20 min
+# in all) does the bot exit so AutomationHQ restarts it.
+UNKNOWN_ROUNDS = 6
+# Android: an app in front that isn't the game is force-stopped before the game starts,
+# unless its package holds one of these (the phone's own screens: never stopped).
+KEEP_RUNNING = ("systemui", "launcher", ".home", "inputmethod", "permissioncontroller", "settings")
+GAME_FRONT_TRIES = 5  # looks (1 s apart) for the game in front after starting it
+GAME_START_ATTEMPTS = 2
 RELAUNCH_COOLDOWN_S = 30.0  # home screen seen again right after a relaunch: give it time
 UNKNOWN_DUMP_MIN_S = 10.0  # unknown screens are saved once each, at most this often
 UNKNOWN_SAME = 6.0  # thumbnails this close (mean abs difference) are the same screen
@@ -581,6 +590,7 @@ class PopupWatcher(threading.Thread):
         self._group_hit: dict[str, float] = {}  # group -> its last action (shared cooldown)
         self._dumped: deque[np.ndarray] = deque(maxlen=40)  # thumbnails of saved unknowns
         self._esc_step = 0
+        self._esc_round = 0  # full 3-step recovery rounds done since the game was last seen
         self._esc_t = 0.0
         self._esc_relaunches: deque[float] = deque(maxlen=8)
         # The button tapped since the board was last seen and when that started (see
@@ -648,6 +658,7 @@ class PopupWatcher(threading.Thread):
                 # Nobody looks: nothing is "unknown for long" (a 30 min break read as
                 # "board hidden 1806s" and counted toward giving up)
                 self._hidden_since, self.last_known, self._esc_step = None, time.monotonic(), 0
+                self._esc_round = 0
                 self._tap_run = None
                 self.stop_event.wait(1.0)
                 continue
@@ -1325,9 +1336,49 @@ class PopupWatcher(threading.Thread):
         if getattr(self.device, "dry_run", False):
             return
         try:
-            self.device.app_start(self.package)
+            self._start_game()
         except Exception as exc:
             log("ERROR", f"relaunching the game failed: {exc!r}")
+
+    def _start_game(self) -> bool:
+        """Start the game. Android: first get rid of whatever other app is in front (the
+        Play Store an ad's Install opened stays in front of a plain relaunch), then check
+        the game really is in front. False if it isn't (or can't be told)."""
+        dev = self.device
+        if getattr(dev, "platform", "") != "android":
+            dev.app_start(self.package)
+            return True
+        for attempt in range(1, GAME_START_ATTEMPTS + 1):
+            self._leave_foreign_app()
+            dev.app_start(self.package)
+            for _ in range(GAME_FRONT_TRIES):
+                time.sleep(1.0)
+                if dev.foreground() == self.package:
+                    return True
+            log(
+                "WARN",
+                f"{self.package} not in front after start {attempt}: {dev.foreground() or '?'}",
+            )
+        return False
+
+    def _leave_foreign_app(self) -> None:
+        """Force-stop the app in front if it isn't the game or one of the phone's own
+        screens; Back if it is still there."""
+        dev = self.device
+        pkg = dev.foreground()
+        if (
+            not pkg
+            or pkg == self.package
+            or pkg == "android"
+            or any(k in pkg for k in KEEP_RUNNING)
+        ):
+            return
+        log("RECOVERY", f"{pkg} is in front of the game; stopping it")
+        dev.app_stop(pkg)
+        time.sleep(0.5)
+        left = dev.foreground()
+        if left and left != self.package:
+            dev.back(why=f"leave {left}")
 
     def _escalate(self, now: float) -> None:
         """Never sit on a screen it doesn't know. The bot's blind taps get the first
@@ -1335,7 +1386,7 @@ class PopupWatcher(threading.Thread):
         phone connection, and finally stop with an error (AutomationHQ restarts the bot)."""
         if self._esc_step and self.last_known > self._esc_t:
             log("RECOVERY", "back in the game")
-            self._esc_step = 0
+            self._esc_step = self._esc_round = 0
         if getattr(self.device, "view_stale", lambda: False)():
             return  # a frozen picture isn't the screen (iphone.py recovers the stream)
         unknown = now - self.last_known
@@ -1362,14 +1413,25 @@ class PopupWatcher(threading.Thread):
                     self.device.reconnect()
                     self.device.app_stop(self.package)
                     time.sleep(1.0)
-                    self.device.app_start(self.package)
+                    self._start_game()
                 except Exception as exc:
                     log("ERROR", f"restarting the game failed: {exc!r}")
         elif self._esc_step == 2 and now - self._esc_t >= UNKNOWN_GIVE_UP_S:
+            self._esc_round += 1
+            if self._esc_round < UNKNOWN_ROUNDS:  # another round before giving up
+                self._esc_step, self._esc_t = 1, now
+                log(
+                    "RECOVERY",
+                    f"round {self._esc_round} of {UNKNOWN_ROUNDS} failed after {unknown:.0f}s; "
+                    "trying again",
+                )
+                self._relaunch_game("still not the game", force=True)
+                return
             self._esc_step = 3
             self._fatal(
                 f"stuck on a screen it doesn't know for {unknown / 60:.0f} min"
-                f"{self.alert_note()}; stopping so the bot can be restarted"
+                f"{self.alert_note()} after {self._esc_round} recovery rounds; "
+                "stopping so the bot can be restarted"
             )
 
     def _fatal(self, message: str) -> None:

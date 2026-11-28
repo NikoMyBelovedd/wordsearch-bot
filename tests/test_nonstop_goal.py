@@ -1,4 +1,5 @@
 """Headless runs don't pace unless asked (owner 11/5): play and nonstop have no daily number."""
+
 import tempfile
 import unittest
 from pathlib import Path
