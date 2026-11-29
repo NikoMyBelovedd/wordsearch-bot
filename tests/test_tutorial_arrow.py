@@ -82,7 +82,11 @@ def test_the_same_arrow_on_other_screen_sizes_and_shapes(size):
 
 
 def _other_fixtures() -> list[Path]:
-    return sorted(p for p in DATA.rglob("*.jpg") if p.stem not in ARROW_TARGETS)
+    # ios_ads: an ad's own pointer graphics can look like an arrow; the watcher never
+    # taps while the App Store card shows (tests/test_ios_ads.py)
+    return sorted(
+        p for p in DATA.rglob("*.jpg") if p.stem not in ARROW_TARGETS and "ios_ads" not in p.parts
+    )
 
 
 @pytest.mark.parametrize("path", _other_fixtures(), ids=lambda p: str(p.relative_to(DATA)))

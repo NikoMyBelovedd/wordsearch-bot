@@ -29,7 +29,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import sysalert, tutorial
+from . import skoverlay, sysalert, tutorial
 from .board import covered_below
 from .debug import dbg, snap, snap_due
 from .device import Device
@@ -140,6 +140,12 @@ TUTORIAL_MAX_TAPS = 3
 # other tap; one that is still there after ALERT_MAX_TAPS taps is left to the
 # unknown-screen recovery. Its labels are read again before every tap.
 ALERT_EVERY_S = 0.5
+# An ad playing under iOS's App Store card (skoverlay.py): looked for while the board is
+# hidden, at most this often; no blind taps while it was seen within AD_LINGER_S (a tap
+# on an ad opens the App Store). It is not "known": the normal unknown timeout still
+# relaunches the game if the ad never shows its own close X.
+AD_EVERY_S = 0.5
+AD_LINGER_S = 4.0
 ALERT_SETTLE_S = 0.6
 ALERT_TAP_GAP_S = 2.5
 ALERT_HOLDOFF_S = 1.5
@@ -586,6 +592,9 @@ class PopupWatcher(threading.Thread):
         self.on_fatal: Callable[[str], None] | None = None  # the bot: stop, exit non-zero
         self.fatal: str | None = None
         self.last_known = time.monotonic()  # the board or a known game screen last seen
+        self.ad_seen = -1e9  # an App Store card over an ad last seen (skoverlay.py)
+        self._ad_looked = -1e9
+        self._ad_logged = False
         self.system_seen = 0.0  # the phone's own UI (home screen, an alert) last seen
         self._group_hit: dict[str, float] = {}  # group -> its last action (shared cooldown)
         self._dumped: deque[np.ndarray] = deque(maxlen=40)  # thumbnails of saved unknowns
@@ -709,7 +718,11 @@ class PopupWatcher(threading.Thread):
         """May the bot tap blind to clear an unknown popup? Only while we know we're in
         the game: on the iPhone home screen a blind tap opened Apple's Watch app."""
         now = time.monotonic()
-        return now - self.last_known < BLIND_TAP_WINDOW_S and now - self.system_seen > 3.0
+        return (
+            now - self.last_known < BLIND_TAP_WINDOW_S
+            and now - self.system_seen > 3.0
+            and now - self.ad_seen > AD_LINGER_S
+        )
 
     def _tick(self) -> None:
         t0 = time.monotonic()
@@ -748,6 +761,7 @@ class PopupWatcher(threading.Thread):
             self._hidden_since = None
             self._tutorial_taps = 0
         else:
+            self._check_ad(shot, now)
             self._check_unknown(shot, now)
             self._check_tutorial(shot, now)
         self._escalate(now)
@@ -1085,10 +1099,32 @@ class PopupWatcher(threading.Thread):
         log("WATCHER", f"tutorial: a white arrow points at {target.center}: tapping it")
         self.device.tap(*target.center, why="tutorial arrow target")
 
+    def _check_ad(self, shot: Shot, now: float) -> None:
+        """iPhone: the App Store card of an ad that is playing. Marks it (no blind taps,
+        logged as a known ad screen) and nothing more: never a tap on the ad."""
+        if not self._sys_ui or now - self._ad_looked < AD_EVERY_S:
+            return
+        self._ad_looked = now
+        try:
+            card = skoverlay.find_card(shot.native)
+        except Exception as exc:
+            log("ERROR", f"ad check failed: {exc!r}")
+            return
+        if card is None:
+            if now - self.ad_seen > AD_LINGER_S:
+                self._ad_logged = False
+            return
+        self.ad_seen = now
+        if not self._ad_logged:
+            self._ad_logged = True
+            log("WATCHER", f"ad playing (App Store card, Get at {card[:2]}): no taps, waiting")
+
     def _check_unknown(self, shot: Shot, now: float) -> None:
         if self._hidden_since is None:
             self._hidden_since = now
             return
+        if now - self.ad_seen <= AD_LINGER_S:
+            return  # a known ad screen, not an unknown popup (no dump)
         hidden = now - self._hidden_since
         if hidden <= UNKNOWN_AFTER_S or now - self._last_unknown_dump < UNKNOWN_DUMP_MIN_S:
             return
