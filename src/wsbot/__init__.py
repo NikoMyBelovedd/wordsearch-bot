@@ -2,7 +2,7 @@
 
 import os
 
-__version__ = "1.2.7"
+__version__ = "1.2.8"
 
 # One bot per phone on one computer: math libraries get one thread each (before numpy
 # loads; OpenBLAS also commits memory per thread).
