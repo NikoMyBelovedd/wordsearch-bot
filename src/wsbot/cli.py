@@ -162,14 +162,45 @@ def headless(
     except AlreadyRunning as exc:
         print(f"{exc} ({serial}).", file=sys.stderr)
         sys.exit(EXIT_ALREADY_RUNNING)
-    signal.signal(signal.SIGINT, lambda *_: bot.stop_event.set())
+    import threading
+    import time
+
+    from .log import log
+    from .restart import RESTART_PAUSE_S, Restarts
+
+    quit_asked = threading.Event()  # Ctrl+C: stop for good, no restart
+
+    def on_sigint(*_) -> None:
+        quit_asked.set()
+        bot.stop_event.set()
+
+    signal.signal(signal.SIGINT, on_sigint)
     from .control import listen
 
-    listen(bot.pause_event)
-    bot.run()
-    if bot.fatal:
-        print(f"The bot stopped: {bot.fatal}", file=sys.stderr)
-        sys.exit(EXIT_GAVE_UP)
+    paused = bot.pause_event  # one pause switch for every restart
+    listen(paused)
+    tries = Restarts()
+    while True:
+        before = goal.session_levels
+        bot.run()
+        if not bot.fatal or quit_asked.is_set():
+            return
+        if not tries.again(played=goal.session_levels > before):
+            print(f"The bot stopped: {bot.fatal}", file=sys.stderr)
+            sys.exit(EXIT_GAVE_UP)
+        log("RECOVERY", f"restarting the bot in {RESTART_PAUSE_S:.0f}s (try {tries.count})")
+        if quit_asked.wait(RESTART_PAUSE_S):
+            return
+        try:
+            bot = Bot(serial, ROOT, goal, dry_run=dry_run)
+        except Exception as exc:  # phone unplugged, another bot took it: retry or give up
+            log("ERROR", f"restarting the bot failed: {exc!r}")
+            if not tries.again(played=False):
+                print(f"The bot stopped: {exc}", file=sys.stderr)
+                sys.exit(EXIT_GAVE_UP)
+            time.sleep(RESTART_PAUSE_S)
+            continue
+        bot.pause_event = paused
 
 
 def capture(serial: str, name: str, crop: str | None, level_done: bool) -> None:

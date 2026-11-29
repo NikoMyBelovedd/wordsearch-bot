@@ -717,11 +717,35 @@ class RunScreen(Screen):
         self.query_one("#mini-banner", Static).update(compact_banner(self.size.width))
 
     def _run_bot(self) -> None:
+        from .restart import RESTART_PAUSE_S, Restarts
+
+        tries = Restarts()
         try:
-            self.bot = self.app.bot_factory(self.app.serial, self.goal)
-            if self.stopping:  # stop was pressed while it was connecting
-                self.bot.stop_event.set()
-            self.bot.run()
+            while True:
+                paused = self.bot.pause_event if self.bot is not None else None
+                self.bot = self.app.bot_factory(self.app.serial, self.goal)
+                if paused is not None:
+                    self.bot.pause_event = paused  # paused before the restart: stays paused
+                if self.stopping:  # stop was pressed while it was connecting
+                    self.bot.stop_event.set()
+                before = self.goal.session_levels
+                self.bot.run()
+                fatal = getattr(self.bot, "fatal", None)
+                if not fatal or self.stopping:
+                    return
+                if not tries.again(played=self.goal.session_levels > before):
+                    self.error = f"stopped: {fatal}"
+                    return
+                self.app.sink(
+                    time.strftime("%H:%M:%S"),
+                    "RECOVERY",
+                    f"restarting the bot in {RESTART_PAUSE_S:.0f}s (try {tries.count})",
+                )
+                end = time.monotonic() + RESTART_PAUSE_S
+                while time.monotonic() < end and not self.stopping:
+                    time.sleep(0.5)
+                if self.stopping:
+                    return
         except Exception as exc:  # show it; the UI must outlive any bot failure
             import traceback
 
