@@ -10,7 +10,7 @@ is also what makes iOS accept injected HID reports:
 - touches: 58-byte mainTouchscreen reports (_ServiceID 257) through the stream
   server's own HID handles, which it reopens after every stream restart;
 - Home / App Switcher: CoreDevice hardware-button events;
-- apps: DVT process control (launch / kill / pid).
+- apps: CoreDevice app service (launch / kill / pid), never DVT.
 
 A browser viewer of the phone comes for free at http://127.0.0.1:<port>/ (a free port
 per bot, logged at start; WSBOT_STREAM_PORT pins one).
@@ -29,6 +29,7 @@ import contextlib
 import http.client
 import logging
 import os
+import signal
 import socket
 import sys
 import threading
@@ -363,6 +364,7 @@ class IPhone:
         self._published_logged = 0
         self._uncollapsed = 0
         self._touches = 0
+        self._app_paths: dict[str, str] = {}  # bundle id -> install folder (_pid_of)
         self._opened_t = 0.0
         threading.Thread(target=self._debug_loop, name="iphone-debug", daemon=True).start()
 
@@ -1292,17 +1294,43 @@ class IPhone:
         await asyncio.sleep(ms / 1000)
         await self._srv._indigo.send_button(*button, BTN_UP)
 
+    # Apps through CoreDevice (remoted), never DVT: a game DVT launched logs into DTServiceHub,
+    # which hangs after hours and freezes every relaunched game on its splash (ahq-device 46640a2).
     async def _app(self, op: str, bundle: str) -> int:
-        from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
-        from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
+        from pymobiledevice3.remote.core_device.app_service import AppServiceService
 
-        async with DvtProvider(self._live_rsd()) as dvt, ProcessControl(dvt) as pc:
-            if op == "launch":
-                return await pc.launch(bundle, kill_existing=True)
-            pid = await pc.process_identifier_for_bundle_identifier(bundle)
-            if op == "kill" and pid:
-                await pc.kill(pid)
-            return pid
+        if op in ("launch", "front"):  # front: a running game back in front, as it was
+            async with AppServiceService(self._live_rsd()) as svc:
+                got = await svc.launch_application(bundle, [], kill_existing=op == "launch")
+            return int(got["processToken"]["processIdentifier"])
+        pid = await self._pid_of(bundle)
+        if op == "kill" and pid:
+            async with AppServiceService(self._live_rsd()) as svc:
+                await svc.send_signal_to_process(pid, signal.SIGKILL)
+        return pid
+
+
+    async def _pid_of(self, bundle: str) -> int:
+        """The app's running pid (0 = not running), found by its install folder (an update
+        moves it: looked up again when nothing matches)."""
+        from pymobiledevice3.remote.core_device.app_service import AppServiceService
+
+        async with AppServiceService(self._live_rsd()) as svc:
+            procs = await svc.list_processes()
+        urls = [(str((p.get("executableURL") or {}).get("relative", "")), p) for p in procs]
+        for fresh in (False, True):
+            path = None if fresh else self._app_paths.get(bundle)
+            if path is None:
+                async with AppServiceService(self._live_rsd()) as svc:
+                    apps = await svc.list_apps()
+                path = next((a["path"] for a in apps if a.get("bundleIdentifier") == bundle), None)
+                if path is None:
+                    return 0
+                self._app_paths[bundle] = path
+            for url, p in urls:
+                if url.startswith(f"file://{path}/"):
+                    return int(p["processIdentifier"])
+        return 0
 
     def _live_rsd(self):
         """The RSD the stream server uses now: after a tunnel drop it reconnects through
